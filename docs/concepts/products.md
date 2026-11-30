@@ -99,7 +99,9 @@ converted/
 ├── additional_outputs/                    intermediate measurements: spot and PSF stamps,
 │                                          fitted amplitudes, ND attenuation, signal-to-noise,
 │                                          flux_frame_vetting.csv, the vetting of every FLUX frame,
-│                                          and star_amplitude_blocks.csv, the table of the FLUX blocks
+│                                          star_amplitude_blocks.csv, the table of the FLUX blocks,
+│                                          and centre_diagnostics.fits, which waffle spots set the
+│                                          star position in each frame, and why
 ├── coro_cube_aligned.fits                 only with align_frames: the science cube with the star
 │                                          on the central pixel (center_cube_aligned.fits for
 │                                          continuous waffle), no inverse variance
@@ -111,6 +113,23 @@ continuous-waffle IFS sequences. For other IFS sequences it has one entry per
 CENTER frame, (39, 4, 2) for 51 Eri. TRAP averages them over the sequence and uses
 that position, per wavelength, for every science frame
 (`science_frames.normalize_centers_to_frames`).
+
+Each position in `image_centers.fits` is where the two diagonals of the four
+{term}`Waffle spots` cross. A spot that does not sit where the waffle pattern puts
+it, for example because a bright companion next to it captured its fit, is left
+out, and the position comes from the other three spots and the pattern measured
+in the frames where all four agree. With two such spots the position of that frame
+is NaN, and the later steps fill or skip it.
+`additional_outputs/centre_diagnostics.fits` records these decisions in two tables.
+`SPOTS` has a row for every channel, frame and spot with the fitted position, its
+radial and tangential distance from the waffle pattern, a status (`ok`,
+`fit_failed` or `capture`) and whether the spot was used. `FRAMES` has a row for
+every channel and frame with the position and how it was obtained: `four` spots,
+`three` spots, `three_square` (three spots and an ideal square pattern, when no
+frame of the sequence had four good spots), `unchecked` (no frame of any channel matched the
+pattern, so the plain crossing point was kept) or `failed`. For frames with four
+spots it also gives the difference between the midpoints of the two diagonals in
+pixels (`D_X`, `D_Y`), a measure of how well the spots agree.
 
 For 51 Eri the IFS `coro_cube.fits` has shape (39, 256, 262, 262) and the IRDIS
 `DB_K12` one (2, 256, 1024, 1024). The IFS `psf_cube_for_postprocessing.fits` has

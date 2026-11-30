@@ -8,7 +8,12 @@ This project follows [Semantic Versioning](https://semver.org/) and the [Keep a 
 
 ## [Unreleased]
 
-No unreleased changes yet.
+### ✨ Added
+- **`additional_outputs/centre_diagnostics.fits` records which waffle spots set the star position in each frame** ([#319](https://github.com/m-samland/spherical/issues/319), [@m-samland](https://github.com/m-samland)).
+
+### 🐛 Fixed
+- **A bright companion next to a waffle spot no longer shifts the measured star centre.** A frame whose waffle spot disagrees with the waffle pattern now takes its centre from the other three spots, and a frame with two such spots is left without a centre.
+  This also changes sequences without a companion, where spot fits fail or a disk or clouds disturb the spots. The `spot_capture` warning and `additional_outputs/centre_diagnostics.fits` show which sequences are affected; re-run those from `find_centers` onward ([#319](https://github.com/m-samland/spherical/issues/319), [@m-samland](https://github.com/m-samland)).
 
 ---
 
