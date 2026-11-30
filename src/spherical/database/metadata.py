@@ -1,5 +1,6 @@
 import collections
 import copy
+import logging
 
 import astropy.units as units
 import numpy as np
@@ -9,6 +10,18 @@ from astropy.table import Table
 from astropy.time import Time
 
 __all__ = ["prepare_dataframe", "compute_times", "compute_angles", "robust_derotator_position", "sexagesimal_to_deg"]
+
+logger = logging.getLogger(__name__)
+
+#: Until this moment the SPHERE derotator ran on a clock out of step with the telescope clock
+#: (Maire et al. 2016, 2021). The repair is dated 2016-07-12, and the drift is still seen in
+#: the data until about 10:00 UT that day (#323).
+DROT2_CLOCK_FIX = Time('2016-07-12T12:00:00', scale='utc')
+#: Per-file clock offsets beyond this (s) come from missing or glitched header values. The
+#: largest offset of a sequence in the archive is about 105 s (#323).
+MAX_CLOCK_OFFSET_S = 200.0
+#: Drifts above this (deg) are applied but logged; they occur in field tracking near the zenith.
+LARGE_DRIFT_DEG = 2.0
 
 #: ``frames_info`` column marking integrations whose file had its derotator position replaced (#186).
 DROT2_OUTLIER_COLUMN = "DROT2 POSITION OUTLIER"
@@ -310,6 +323,98 @@ def compute_times(frames_info: pd.DataFrame) -> None:
     frames_info['MJD END'] = mjd_end
 
 
+def _fold_180(angle):
+    return np.degrees(np.arctan(np.tan(np.radians(angle))))
+
+
+def _wrap_180(angle):
+    return (angle + 180.0) % 360.0 - 180.0
+
+
+def _weighted_median(values, weights):
+    order = np.argsort(values)
+    cumulative = np.cumsum(weights[order])
+    return values[order][np.searchsorted(cumulative, 0.5 * cumulative[-1])]
+
+
+def derotator_drift(frames_info, drot_mode, coord, earth_location, ra_hour, dec, geolat):
+    """Derotator error of each integration before the clock fix of July 2016 (#323).
+
+    Until then the derotator control unit ran on a clock offset by ``dt`` from the
+    telescope clock. The derotator stood where its control law puts it at ``t + dt``,
+    which rotates the image by ``-eps`` relative to the nominal angle, with
+    ``eps(t) = -dt * dL/dt`` and ``L = ALT`` in pupil tracking, ``L = ALT - PARANG`` in
+    field tracking (Maire et al. 2016, 2021). ``dt`` is one value per sequence, fitted on
+    ``INS4 DROT2 END`` of every file, because ``INS4 DROT2 BEGIN`` is often read at the end
+    of the exposure (in about half of the IFS science files).
+
+    Args:
+        frames_info: One sequence, one row per integration, after ``compute_times``.
+        drot_mode: ``INS4 DROT2 MODE`` of the sequence.
+        coord: Target coordinates.
+        earth_location: Observatory location.
+        ra_hour, dec, geolat: Right ascension, declination and latitude for the
+            parallactic angle.
+
+    Returns:
+        ``eps`` in degrees, one value per row; 0 after the fix and in other modes.
+    """
+    n_rows = len(frames_info)
+    pre_fix = frames_info['MJD'].to_numpy(dtype=float) < DROT2_CLOCK_FIX.mjd
+    if drot_mode not in ('ELEV', 'SKY') or not pre_fix.any():
+        return np.zeros(n_rows)
+
+    def altitude(times):
+        return coord.transform_to(AltAz(obstime=times, location=earth_location)).alt.deg
+
+    def law_angle(times):
+        angle = altitude(times)
+        if drot_mode == 'SKY':
+            ha = (times.sidereal_time('apparent') - ra_hour).wrap_at(12 * units.hourangle)
+            angle = angle - parallactic_angle(ha, dec, geolat).value
+        return angle
+
+    def law_rate(times, step_s=15.0):
+        step = step_s * units.s
+        return _wrap_180(law_angle(times + step) - law_angle(times - step)) / (2 * step_s)
+
+    files = frames_info.drop_duplicates('DP.ID')
+    try:
+        alt_start = files['TEL ALT'].to_numpy(dtype=float)
+        drot_end = files['INS4 DROT2 END'].to_numpy(dtype=float)
+        angle_end = -2.0 * drot_end
+        if drot_mode == 'SKY':
+            angle_end = (angle_end + files['INS4 DROT2 POSANG'].to_numpy(dtype=float)
+                         - files['TEL PARANG END'].to_numpy(dtype=float))
+        start = Time(files['DATE-OBS'].to_numpy(dtype='datetime64[ns]'), scale='utc', location=earth_location)
+        end = Time(files['DET FRAM UTC'].to_numpy(dtype='datetime64[ns]'), scale='utc', location=earth_location)
+    except KeyError as err:
+        logger.warning('Derotator drift not corrected, header value missing: %s', err)
+        return np.zeros(n_rows)
+
+    # TEL ALT includes refraction and astropy's altitude does not, so only the change since
+    # the start of the file is taken from astropy.
+    angle_end = angle_end + alt_start + altitude(end) - altitude(start)
+    rate_end = law_rate(end)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        offset = -_fold_180(angle_end) / rate_end
+    # Missing header values are stored as 0 in some tables and as -10000 in the file table.
+    usable = (np.isfinite(offset) & (np.abs(offset) < MAX_CLOCK_OFFSET_S)
+              & (alt_start > 0) & (alt_start <= 90) & (drot_end != 0) & (drot_end > -1000))
+    if not usable.any():
+        logger.warning('Derotator drift not corrected: no usable INS4 DROT2 END in %s',
+                       ', '.join(files['DP.ID'].astype(str)))
+        return np.zeros(n_rows)
+    clock_offset = _weighted_median(offset[usable], np.abs(rate_end[usable]))
+
+    times = Time(frames_info['TIME'].to_numpy(dtype='datetime64[ns]'), scale='utc', location=earth_location)
+    drift = np.where(pre_fix, -clock_offset * law_rate(times), 0.0)
+    if np.any(np.abs(drift) > LARGE_DRIFT_DEG):
+        logger.warning('Derotator drift up to %.2f deg (clock offset %.1f s); applied.',
+                       np.abs(drift).max(), clock_offset)
+    return drift
+
+
 def compute_angles(frames_info, true_north=-1.75):
     '''
     Compute the various angles associated to frames: RA, DEC, parang,
@@ -324,26 +429,6 @@ def compute_angles(frames_info, true_north=-1.75):
     drot_mode = frames_info['INS4 DROT2 MODE'].unique()
     if len(drot_mode) != 1:
         raise ValueError('Derotator mode has several values in the sequence')
-
-    # Derotator drift before 2016-07-12 (Maire et al. 2016, Eq. 1), from the
-    # file-start header values. The angle is 0 mod 180 deg for a synchronised
-    # derotator: ALT - 2 DROT2 in pupil tracking, ALT - PARANG - 2 DROT2 + POSANG
-    # in field tracking (#187).
-    date_fix = Time('2016-07-12')
-    drift = 0
-    if np.any(frames_info['MJD'].values <= date_fix.mjd):
-        try:
-            angle = (frames_info['TEL ALT'].values.astype('float')
-                     - 2. * frames_info['INS4 DROT2 BEGIN'].values.astype('float'))
-            if drot_mode == 'SKY':
-                angle += (frames_info['INS4 DROT2 POSANG'].values.astype('float')
-                          - frames_info['TEL PARANG START'].values.astype('float'))
-            drift = np.degrees(np.arctan(np.tan(np.radians(angle))))
-        except KeyError:
-            drift = 0
-    # Field tracking does not use the parallactic angle, so its drift enters the
-    # derotation angle directly.
-    pa_correction = 0 if drot_mode == 'SKY' else drift
 
     # RA/DEC
     # A file whose derotator position disagrees with the rest takes the sequence's (#186).
@@ -365,6 +450,12 @@ def compute_angles(frames_info, true_north=-1.75):
     geolat = Angle(frames_info['TEL GEOLAT'].values[0], units.degree)
     geoelev = frames_info['TEL GEOELEV'].values[0]
     earth_location = EarthLocation.from_geodetic(geolon, geolat, geoelev)
+
+    # Derotator drift before the clock fix of July 2016 (#323). Field tracking does not use
+    # the parallactic angle, so there the drift enters the derotation angle directly.
+    drift = derotator_drift(frames_info, drot_mode[0], SkyCoord(ra=ra_hour[0], dec=dec[0], frame='icrs'),
+                            earth_location, ra_hour[0], dec[0], geolat)
+    pa_correction = 0 if drot_mode == 'SKY' else -drift
 
     utc = Time(frames_info['TIME START'].values.astype(str), scale='utc', location=earth_location)
     lst = utc.sidereal_time('apparent')
@@ -406,7 +497,7 @@ def compute_angles(frames_info, true_north=-1.75):
     #  PUP_OFFSET = +135.99 ± 0.11 (ELEV derotator mode, i.e. pupil tracking)
     # In field tracking (SKY) the field does not rotate and North is set by the
     # derotator position angle (Maire et al. 2016; IRDAP, van Holstein et al. 2020):
-    # DEROT ANGLE = POSANG + DRIFT + INSTRUMENT_OFFSET + TRUE_NORTH
+    # DEROT ANGLE = POSANG - DRIFT + INSTRUMENT_OFFSET + TRUE_NORTH
     #  INSTRUMENT_OFFSET
     #   IFS = -100.48 ± 0.10
     #   IRD =    0.00 ± 0.00
@@ -427,7 +518,7 @@ def compute_angles(frames_info, true_north=-1.75):
     if drot_mode == 'ELEV':
         pupoff = 135.99
     elif drot_mode == 'SKY':
-        pupoff = frames_info['INS4 DROT2 POSANG'] + drift
+        pupoff = frames_info['INS4 DROT2 POSANG'] - drift
         parang = 0
     elif drot_mode == 'STAT':
         pupoff = -100.48

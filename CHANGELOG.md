@@ -8,7 +8,9 @@ This project follows [Semantic Versioning](https://semver.org/) and the [Keep a 
 
 ## [Unreleased]
 
-No unreleased changes yet.
+### 🐛 Fixed
+- **Frames taken before 12 July 2016 get the right derotator clock correction.** Their `DEROT ANGLE` was off by more than 0.1° in 14 to 64 % of the science files of that period, depending on instrument and tracking mode.
+  Re-run reductions of these sequences with `force={"compute_frames_info"}`; later observations do not change ([#323](https://github.com/m-samland/spherical/issues/323), [@m-samland](https://github.com/m-samland)).
 
 ---
 
