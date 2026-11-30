@@ -8,6 +8,9 @@ This project follows [Semantic Versioning](https://semver.org/) and the [Keep a 
 
 ## [Unreleased]
 
+### ✨ Added
+- **`additional_outputs/centre_diagnostics.fits` records which waffle spots set the star position in each frame** ([#319](https://github.com/m-samland/spherical/issues/319), [@m-samland](https://github.com/m-samland)).
+
 ### 🔧 Changed
 - **The star amplitude now follows the WFS flux across a change of the WFS configuration and fills gaps from several SPARTA readings.** Science frames taken after a change of spatial filter keep their measured WFS flux instead of being interpolated across, FLUX blocks in the configurations of the science frames enter the PSF, and the WFS flux ratio across each change is logged as information, with a warning only when it is more than 10% from 1.
   Gaps are filled from the median of up to five SPARTA readings at each edge, set with the new `star_amplitude_fill_samples` and `star_amplitude_fill_window_s` parameters.
@@ -17,6 +20,8 @@ This project follows [Semantic Versioning](https://semver.org/) and the [Keep a 
 ### 🐛 Fixed
 - **Frames taken before 12 July 2016 get the right derotator clock correction.** Their `DEROT ANGLE` was off by more than 0.1° in 14 to 64 % of the science files of that period, depending on instrument and tracking mode.
   Re-run reductions of these sequences with `force={"compute_frames_info"}`; later observations do not change ([#323](https://github.com/m-samland/spherical/issues/323), [@m-samland](https://github.com/m-samland)).
+- **A bright companion next to a waffle spot no longer shifts the measured star centre.** A frame whose waffle spot disagrees with the waffle pattern now takes its centre from the other three spots, and a frame with two such spots is left without a centre.
+  This also changes sequences without a companion, where spot fits fail or a disk or clouds disturb the spots. The `spot_capture` warning and `additional_outputs/centre_diagnostics.fits` show which sequences are affected; re-run those from `find_centers` onward ([#319](https://github.com/m-samland/spherical/issues/319), [@m-samland](https://github.com/m-samland)).
 
 ---
 

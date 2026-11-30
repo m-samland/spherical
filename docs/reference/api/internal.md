@@ -11,6 +11,7 @@ change between releases without notice.
    spherical.pipeline.cube_selection
    spherical.pipeline.badframe_selection
    spherical.pipeline.center_fit_assessment
+   spherical.pipeline.waffle_pattern
    spherical.pipeline.flux_calibration
    spherical.pipeline.flux_vetting
    spherical.pipeline.star_amplitude

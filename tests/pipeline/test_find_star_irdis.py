@@ -170,7 +170,7 @@ class TestCrossChannelOffset:
         # fit_centers_in_parallel concatenates on axis=1.
         fake_results = [
             (
-                np.zeros((4, 1, 2), dtype=np.float32),          # spot_centers  (nspots, 1, 2)
+                np.full((2, 1, 4, 2), np.nan, dtype=np.float32),  # spot_centers (n_wave, 1, nspots, 2)
                 np.zeros((6, 1), dtype=np.float32),             # spot_distances (6, 1)
                 image_centers_full[:, i:i + 1, :],              # image_centers  (2, 1, 2)
                 np.zeros((2, 1), dtype=np.float32),             # spot_amplitudes (2, 1)
@@ -213,12 +213,13 @@ class TestCrossChannelOffset:
         )
 
         image_centers_full = np.array([[[100.0, 200.0]], [[101.0, 187.0]]], dtype=np.float32)
+        # One result per frame of the four-frame cube, as the real pool returns.
         fake_results = [(
-            np.zeros((4, 1, 2), dtype=np.float32),
+            np.full((2, 1, 4, 2), np.nan, dtype=np.float32),
             np.zeros((6, 1), dtype=np.float32),
             image_centers_full,
             np.zeros((2, 1), dtype=np.float32),
-        )]
+        )] * 4
         with patch.object(find_star, "parallel_map_ordered", return_value=fake_results):
             find_star.fit_centers_in_parallel(str(tmp_path), observation, ncpu=1)
 

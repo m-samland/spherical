@@ -24,6 +24,15 @@ from spherical.pipeline.steps.irdis_preprocess import (
     nominal_star_positions,
     read_crop_origins,
 )
+from spherical.pipeline.waffle_pattern import (
+    FAILED,
+    SPOT_CAPTURE,
+    SPOT_FIT_FAILED,
+    THREE,
+    THREE_SQUARE,
+    robust_centres,
+    write_centre_diagnostics,
+)
 
 global_cmap = 'inferno'
 
@@ -896,6 +905,51 @@ def _fit_center_for_cube(args) -> Tuple[int, np.ndarray, np.ndarray, np.ndarray,
 
     return index, (spot_centers, spot_distances, image_centers, spot_amplitudes)
 
+def _log_spot_checks(robust, logger):
+    """Warn about channels whose centre needed fewer than four spots, once per channel or once for IFS."""
+    estimator, status = robust.estimator, robust.spot_status
+    recovered = np.isin(estimator, (THREE, THREE_SQUARE))
+    n_capture = (status == SPOT_CAPTURE).sum(axis=(1, 2))
+    n_three = recovered.sum(axis=1)
+    n_failed = (estimator == FAILED).sum(axis=1)
+    affected = np.flatnonzero((n_capture > 0) | (n_three > 0) | (n_failed > 0))
+
+    def describe(capture, three, failed):
+        return (f"{capture} waffle spot fit(s) disagree with the waffle pattern; {three} frame(s) centred on "
+                f"three spots, {failed} frame(s) without a centre")
+
+    # One line per channel is unreadable for the 39 IFS channels.
+    if affected.size and estimator.shape[0] > 4:
+        logger.warning(
+            f"{affected.size} of {estimator.shape[0]} channels: "
+            f"{describe(int(n_capture.sum()), int(n_three.sum()), int(n_failed.sum()))}.",
+            extra={"step": "fit_centers", "status": "spot_capture", "channels": affected.tolist(),
+                   "n_capture": int(n_capture.sum()), "n_three": int(n_three.sum()), "n_failed": int(n_failed.sum())},
+        )
+    else:
+        for ch in affected:
+            logger.warning(
+                f"Channel {ch}: {describe(int(n_capture[ch]), int(n_three[ch]), int(n_failed[ch]))}.",
+                extra={"step": "fit_centers", "status": "spot_capture", "channel": int(ch),
+                       "n_capture": int(n_capture[ch]), "n_three": int(n_three[ch]), "n_failed": int(n_failed[ch])},
+            )
+    left = np.clip(robust.left_out, 0, 3)[..., None]
+    rescued = (recovered & (robust.left_out >= 0)
+               & (np.take_along_axis(status, left, axis=-1)[..., 0] == SPOT_FIT_FAILED)).sum()
+    if rescued:
+        logger.info(
+            f"{int(rescued)} channel-frame(s) with a failed spot fit centred on the other three spots.",
+            extra={"step": "fit_centers", "status": "info"},
+        )
+    for orient in sorted({o for _, o in robust.unchecked_groups}):
+        channels = [ch for ch, o in robust.unchecked_groups if o == orient]
+        logger.warning(
+            f"Waffle orientation '{orient}': no frame of any channel matches the waffle pattern model, "
+            f"so the spot check was not applied and the raw centres were kept in {len(channels)} channel(s).",
+            extra={"step": "fit_centers", "status": "pattern_model_mismatch", "channels": channels},
+        )
+
+
 @optional_logger
 def fit_centers_in_parallel(
     converted_dir: str,
@@ -923,7 +977,9 @@ def fit_centers_in_parallel(
     In ``converted_dir``:
 
     ``image_centers.fits``
-        Star center positions for each wavelength channel from waffle spot fitting.
+        Star center positions for each wavelength channel from waffle spot fitting. When one spot
+        disagrees with the waffle pattern (for example a companion captured its fit), the centre comes
+        from the other three spots; with two or more it is NaN (#319).
 
     In ``converted_dir/additional_outputs/``:
 
@@ -935,6 +991,9 @@ def fit_centers_in_parallel(
     ``spot_fit_amplitudes.fits``
         Fitted amplitudes of waffle spots for each wavelength channel, NaN
         for a failed fit.
+    ``centre_diagnostics.fits``
+        Per spot and frame: whether the spot agreed with the waffle pattern and was used, and how each
+        centre was obtained (four spots, three spots, unchecked or failed), with the diagonal difference.
 
     In ``converted_dir/center_plots/`` (if plotting is enabled): visualization plots
     of the center fitting results.
@@ -970,6 +1029,8 @@ def fit_centers_in_parallel(
     - Fits the four waffle spots created by the coronagraph
     - Fits twice when the measured centres move the spot search boxes, so a
       stale nominal seed cannot bias the result (#144)
+    - Re-seeds from centres that only use spots agreeing with the waffle pattern, so a
+      captured spot cannot pull the search boxes towards a companion (#319)
     - Uses robust statistics to handle outliers in spot positions
     - Handles both single-frame and cube data formats
     - Includes quality metrics for fit assessment
@@ -1072,6 +1133,16 @@ def fit_centers_in_parallel(
             desc=desc,
         )
 
+    lod_px = lambda_over_d_pixels(np.ravel(wavelengths), IRDIS_PIXEL_SCALE_MAS if instrument == "IRDIS" else 7.46)
+    orientations = frame_info_center['OCS WAFFLE ORIENT'].to_numpy()
+
+    def _robust(results):
+        return robust_centres(
+            np.concatenate([r[0] for r in results], axis=1),
+            np.concatenate([r[2] for r in results], axis=1),
+            np.ravel(wavelengths), lod_px, orientations, instrument,
+        )
+
     # Self-correcting seed. The nominal is calibrated on one epoch, and a later
     # realignment of the coronagraph leaves it pointing several pixels off, which
     # walks the spots to the edge of their 16 px search box and biases the
@@ -1079,11 +1150,13 @@ def fit_centers_in_parallel(
     # measured until the boxes stop moving; about 10 px off this takes two steps.
     # These passes keep fits beyond the region a fit may reach, because with a
     # stale seed the real spots lie there. The final pass stores such fits as
-    # failed (#286).
+    # failed (#286). The seed is taken from the robust centres: a companion that captures one spot in
+    # every frame would otherwise pull the seed, and with it all four boxes, towards itself (#319).
     seed = center_guess
+    seed_converged = True
     results = _run_pass(seed, "Measuring centers", reject_outside_box=False)
     for _ in range(3):
-        refined_guess = refine_center_seed(np.concatenate([r[2] for r in results], axis=1), seed)
+        refined_guess = refine_center_seed(_robust(results).centres, seed)
         if not seed_boxes_would_move(seed, refined_guess):
             break
         delta = refined_guess - seed
@@ -1105,6 +1178,13 @@ def fit_centers_in_parallel(
         )
         seed = refined_guess
         results = _run_pass(seed, "Measuring centers (re-seeded)", reject_outside_box=False)
+    else:
+        seed_converged = not seed_boxes_would_move(seed, refine_center_seed(_robust(results).centres, seed))
+        if not seed_converged:
+            logger.warning(
+                "The spot search boxes would still move after the last re-seed; the centres may be biased.",
+                extra={"step": "fit_centers", "status": "seed_not_converged"},
+            )
     if seed is center_guess:
         logger.info(
             "Seed already within a pixel of the measured centres, no re-seed needed.",
@@ -1116,7 +1196,8 @@ def fit_centers_in_parallel(
 
     spot_centers = np.concatenate(spot_centers_list, axis=1)
     spot_distances = np.concatenate(spot_distances_list, axis=1)
-    image_centers = np.concatenate(image_centers_list, axis=1)
+    robust = _robust(results)
+    image_centers = robust.centres
     spot_fit_amplitudes = np.concatenate(spot_amplitudes_list, axis=1)
 
     n_failed = int(np.isnan(spot_fit_amplitudes).sum())
@@ -1148,6 +1229,11 @@ def fit_centers_in_parallel(
     fits.writeto(additional_outputs_dir / 'spot_centers.fits', spot_centers, overwrite=True)
     fits.writeto(additional_outputs_dir / 'spot_distances.fits', spot_distances, overwrite=True)
     fits.writeto(additional_outputs_dir / 'spot_fit_amplitudes.fits', spot_fit_amplitudes, overwrite=True)
+    write_centre_diagnostics(
+        additional_outputs_dir / 'centre_diagnostics.fits', robust, spot_centers, orientations, instrument,
+        {"SEEDCONV": seed_converged},
+    )
+    _log_spot_checks(robust, logger)
     fits.writeto(
         os.path.join(converted_dir, 'image_centers.fits'),
         image_centers,
