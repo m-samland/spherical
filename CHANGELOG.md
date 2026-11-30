@@ -14,6 +14,10 @@ This project follows [Semantic Versioning](https://semver.org/) and the [Keep a 
   Sequences with a configuration change can change from stable to variable or leave a fallback to amplitude 1.
   Force `calibrate_star_amplitude` and re-run TRAP for sequences with gaps or a configuration change ([#311](https://github.com/m-samland/spherical/issues/311), [@m-samland](https://github.com/m-samland)).
 
+### 🐛 Fixed
+- **Frames taken before 12 July 2016 get the right derotator clock correction.** Their `DEROT ANGLE` was off by more than 0.1° in 14 to 64 % of the science files of that period, depending on instrument and tracking mode.
+  Re-run reductions of these sequences with `force={"compute_frames_info"}`; later observations do not change ([#323](https://github.com/m-samland/spherical/issues/323), [@m-samland](https://github.com/m-samland)).
+
 ---
 
 ## [3.3.0] - 2026-11-23 – Observing Conditions and Star Amplitude

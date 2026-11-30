@@ -37,6 +37,14 @@ for IFS and 0° for {term}`IRDIS`, and {term}`True north` is -1.75°. `PARANG` a
 `DEROT ANGLE` are computed at the middle of each exposure (see
 [Time stamps](#time-stamps)).
 
+Until 12 July 2016 the SPHERE derotator ran on a clock out of step with the telescope clock and turned the field by an extra drift ε
+([Maire et al. 2016](https://arxiv.org/abs/1609.06681), Sect. 3.3.2; [Maire et al. 2021](https://ui.adsabs.harvard.edu/abs/2021JATIS...7c5004M/abstract), Sect. 3.1).
+spherical subtracts ε from `PARANG` in pupil tracking and from `INS4 DROT2 POSANG` in field tracking, for frames taken before 2016-07-12 12:00 UT.
+The sign was measured in field tracking, where the true north found on calibration fields falls as ε grows (Maire et al. 2016, Fig. 4).
+Pupil tracking uses the same derotator and optical path and differs only in where the derotator is told to point, so the same sign applies there.
+It fits one clock offset per sequence on the end-of-exposure derotator angle `INS4 DROT2 END` and turns it into ε for each frame.
+The start-of-exposure value `INS4 DROT2 BEGIN` is not used, because in about half of the IFS science files it is written at the end of the exposure.
+
 ```{instrument-background}
 In pupil-tracking mode the derotator holds the telescope pupil, and with it the
 star's speckle pattern, fixed on the detector, so the sky turns during the night.
