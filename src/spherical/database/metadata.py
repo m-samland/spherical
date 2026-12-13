@@ -1,5 +1,6 @@
 import collections
 import copy
+import logging
 
 import astropy.units as units
 import numpy as np
@@ -10,12 +11,16 @@ from astropy.time import Time
 
 __all__ = ["prepare_dataframe", "compute_times", "compute_angles", "robust_derotator_position", "sexagesimal_to_deg"]
 
+logger = logging.getLogger(__name__)
+
 #: ``frames_info`` column marking integrations whose file had its derotator position replaced (#186).
 DROT2_OUTLIER_COLUMN = "DROT2 POSITION OUTLIER"
 #: A file whose derotator position lies further than this (arcsec) from the sequence median is an outlier.
 DROT2_OUTLIER_ARCSEC = 60.0
 #: Outliers are replaced only if all the other files lie within this (arcsec) of their median.
 DROT2_CONSISTENT_ARCSEC = 10.0
+#: Pre-2016 drift magnitudes above this (deg) are header glitches, not drifts (#323).
+MAX_PRE2016_DRIFT_DEG = 5.0
 
 
 def ensure_dataframe(data):
@@ -338,7 +343,17 @@ def compute_angles(frames_info, true_north=-1.75):
             if drot_mode == 'SKY':
                 angle += (frames_info['INS4 DROT2 POSANG'].values.astype('float')
                           - frames_info['TEL PARANG START'].values.astype('float'))
-            drift = np.degrees(np.arctan(np.tan(np.radians(angle))))
+            measured = np.degrees(np.arctan(np.tan(np.radians(angle))))
+            # #323: the pre-2016 drift entered with the wrong sign; values
+            # above a few degrees are header glitches, not drifts.
+            drift = -measured
+            glitch = np.abs(measured) > MAX_PRE2016_DRIFT_DEG
+            if np.any(glitch):
+                logger.warning(
+                    "Skipping pre-2016 derotator drift correction for %d "
+                    "frame(s) with |drift| above %s deg (#323)",
+                    int(np.count_nonzero(glitch)), MAX_PRE2016_DRIFT_DEG)
+                drift = np.where(glitch, 0.0, drift)
         except KeyError:
             drift = 0
     # Field tracking does not use the parallactic angle, so its drift enters the

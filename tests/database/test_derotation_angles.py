@@ -6,6 +6,8 @@ wrap, or the derotation angle jumps by 360 deg and the table's ``ROTATION`` repo
 343 deg instead of 17 deg.
 """
 
+import logging
+
 import numpy as np
 import pandas as pd
 from astropy import units as u
@@ -143,4 +145,98 @@ def test_pre_2016_drift_correction_still_applies_outside_field_tracking():
     frames["INS4 DROT2 BEGIN"] = 29.8
     compute_angles(frames)
 
-    assert np.allclose(frames["PARANG"] - reference["PARANG"], 0.4)
+    assert np.allclose(frames["PARANG"] - reference["PARANG"], -0.4)
+
+
+def test_pre_2016_field_tracking_subtracts_drift():
+    """Field tracking subtracts the drift (#323): DEROT ANGLE = POSANG - drift - 1.75.
+
+    ALT - 2 DROT2 BEGIN + POSANG - PARANG START = 60 - 59.6 + 0 - 0 = +0.4 deg,
+    so the corrected drift is -0.4 deg and DEROT ANGLE must be -0.4 - 1.75.
+    """
+    times = pd.date_range("2016-11-18T00:39:23", periods=2, freq="10min")
+    frames = _hr8799_frames(times)
+    frames["MJD"] = 57500.0
+    frames["INS4 DROT2 MODE"] = "SKY"
+    frames["INS4 DROT2 POSANG"] = 0.0
+    frames["TEL ALT"] = 60.0
+    frames["INS4 DROT2 BEGIN"] = 29.8
+    frames["TEL PARANG START"] = 0.0
+
+    compute_angles(frames)
+
+    assert np.allclose(frames["DEROT ANGLE"].to_numpy(), -0.4 - 1.75)
+
+
+def test_large_pre_2016_drift_left_uncorrected_with_warning(caplog):
+    """Header glitches (|drift| of 40 deg here) must be skipped with a warning (#323)."""
+    times = pd.date_range("2016-11-18T00:39:23", periods=2, freq="10min")
+    reference = _hr8799_frames(times)
+    compute_angles(reference)
+
+    frames = _hr8799_frames(times)
+    frames["MJD"] = 57500.0
+    frames["TEL ALT"] = 0.0
+    frames["INS4 DROT2 BEGIN"] = -20.0
+
+    with caplog.at_level(logging.WARNING, logger="spherical.database.metadata"):
+        compute_angles(frames)
+
+    assert np.allclose(frames["PARANG"] - reference["PARANG"], 0.0)
+    assert np.allclose(frames["DEROT ANGLE"] - reference["DEROT ANGLE"], 0.0)
+    assert (
+        "Skipping pre-2016 derotator drift correction for 2 frame(s) "
+        "with |drift| above 5.0 deg (#323)" in caplog.text
+    )
+
+
+def test_pre_2016_mixed_glitch_and_normal_frames():
+    """Skipped glitch frames must not corrupt normal frames in the same sequence (#323)."""
+    times = pd.date_range("2016-11-18T00:39:23", periods=2, freq="10min")
+    reference = _hr8799_frames(times)
+    compute_angles(reference)
+
+    frames = _hr8799_frames(times)
+    frames["MJD"] = 57500.0
+    frames["INS4 DROT2 MODE"] = "STAT"
+    frames["TEL ALT"] = [0.0, 60.0]
+    frames["INS4 DROT2 BEGIN"] = [-20.0, 29.8]
+
+    compute_angles(frames)
+
+    assert np.allclose(
+        (frames["PARANG"] - reference["PARANG"]).to_numpy(), [0.0, -0.4])
+
+
+def test_pre_2016_drift_at_threshold_still_applies():
+    """A drift of exactly MAX_PRE2016_DRIFT_DEG is applied, not skipped (#323)."""
+    times = pd.date_range("2016-11-18T00:39:23", periods=2, freq="10min")
+    reference = _hr8799_frames(times)
+    compute_angles(reference)
+
+    frames = _hr8799_frames(times)
+    frames["MJD"] = 57500.0
+    frames["INS4 DROT2 MODE"] = "STAT"
+    frames["TEL ALT"] = 60.0
+    frames["INS4 DROT2 BEGIN"] = 27.5
+
+    compute_angles(frames)
+
+    assert np.allclose(frames["PARANG"] - reference["PARANG"], -5.0)
+
+
+def test_pre_2016_drift_above_threshold_skipped():
+    """A drift just above MAX_PRE2016_DRIFT_DEG is skipped like a glitch (#323)."""
+    times = pd.date_range("2016-11-18T00:39:23", periods=2, freq="10min")
+    reference = _hr8799_frames(times)
+    compute_angles(reference)
+
+    frames = _hr8799_frames(times)
+    frames["MJD"] = 57500.0
+    frames["INS4 DROT2 MODE"] = "STAT"
+    frames["TEL ALT"] = 60.0
+    frames["INS4 DROT2 BEGIN"] = 27.25
+
+    compute_angles(frames)
+
+    assert np.allclose(frames["PARANG"] - reference["PARANG"], 0.0)
